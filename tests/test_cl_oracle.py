@@ -227,3 +227,22 @@ def test_bf16_dual_view_with_tiled_second_stage_gradients(device):
     assert torch.isfinite(objective)
     for name,param in model.named_parameters():
         assert param.grad is not None and torch.isfinite(param.grad).all(), name
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_bf16_fused_readout_uses_native_bias_dtype(device, monkeypatch):
+    from shifted_attention.cl_channel import ConvolutionalLagAttention
+    from shifted_attention.config import ModelConfig
+    module = ConvolutionalLagAttention(ModelConfig()).to(device)
+    q = torch.randn(4, 8, 32, 32, device=device, dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(4, 8, 64, 32, device=device, dtype=torch.bfloat16, requires_grad=True)
+    v = torch.randn_like(k, requires_grad=True)
+    live = torch.ones(k.shape[:-1], device=device, dtype=torch.bool)
+    native = F.scaled_dot_product_attention
+    def check(query, key, value, *, attn_mask, dropout_p):
+        assert attn_mask.dtype == query.dtype
+        return native(query, key, value, attn_mask=attn_mask, dropout_p=dropout_p)
+    monkeypatch.setattr(F, "scaled_dot_product_attention", check)
+    module._match(q, k, v, live).sum().backward()
+    for t in (q, k, v, module.lag_bias):
+        assert t.grad is not None and t.grad.isfinite().all()

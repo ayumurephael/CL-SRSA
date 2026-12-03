@@ -65,7 +65,7 @@ class ConvolutionalLagAttention(nn.Module):
             if kp <= size:
                 # SDPA can safely evaluate an empty row on dummy keys, then discard it.
                 mask = bias(0,kp).unsqueeze(0).masked_fill(~(live | ~nonempty), -torch.inf)
-                out = F.scaled_dot_product_attention(q,key,value,attn_mask=mask,dropout_p=0.)
+                out = F.scaled_dot_product_attention(q,key,value,attn_mask=mask.to(q.dtype),dropout_p=0.)
                 output.append(torch.where(nonempty,out,0.).to(accumulation_dtype(q)))
                 continue
             # One global softmax over both axes, even when the source is tiled.
