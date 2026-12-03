@@ -1,0 +1,21 @@
+{
+  "architecture_id": "dual-stream-cl-srsa-w256-v1",
+  "seed": 17,
+  "world_size": 6,
+  "expected_train_parameters": 29542083,
+  "expected_inference_parameters": 29016002,
+  "manifests": {
+    "train": "f91af55824cb4bdbe5e4fc47bc1ae365472d008c2a8b0a3132bc78e428851a77",
+    "validation": "8cb912bf0559edb3b3d0fdf04a9b7ddc3514e990913bb6ca6e699c4b9e08e528",
+    "test": "c09a85ad850cc2c903315946b55f4ceb1944573a6a17d3c7a6262bfe74b09466"
+  },
+  "arguments": [
+    "--system", "F", "--stream-width", "256", "--seed", "17",
+    "--steps", "30000", "--warmup", "3000", "--global-batch", "24",
+    "--microbatch", "1", "--eval-batch", "2", "--workers", "1",
+    "--interval", "8000", "--recovery-interval", "1000",
+    "--channel-chunk", "64", "--source-chunk", "512", "--time-chunk", "256", "--patch-chunk", "64",
+    "--lag-head-tile", "2", "--lag-receiver-tile", "32", "--lag-donor-tile", "128",
+    "--checkpoint-blocks", "--no-checkpoint-decoder", "--balance-ranks", "--aux-reconstruction"
+  ]
+}
