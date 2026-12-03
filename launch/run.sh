@@ -31,7 +31,7 @@ profile)
     test ! -f "$accept/acceptance.json"
     if [[ -s "$accept/updates.jsonl" ]]; then mv "$accept/updates.jsonl" "$accept/updates-$(date +%s).jsonl"; fi
     nvidia-smi --query-gpu=index,name,memory.total,memory.free,utilization.gpu --format=csv > "$accept/gpu-before.csv"
-    exec python3 -m torch.distributed.run --standalone --nproc-per-node=6 launch/profile.py --output "$accept" --dataset "$CORPUS" --commit "$commit"
+    exec python3 -m torch.distributed.run --standalone --nproc-per-node=6 -m launch.benchmark_update --output "$accept" --dataset "$CORPUS" --commit "$commit"
     ;;
 train|resume)
     test "$(cat "$accept/qa.passed")" = "$commit"
