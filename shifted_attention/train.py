@@ -22,8 +22,11 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 
 from .config import ModelConfig
+from .data import REPLACEMENT_EDITION
+from .rank_balance import RANK_BALANCE_VERSION, SHAPE_BALANCE_VERSION, rank_offsets
 from .data import Corpus, atomic_json, build_index, collate, consumption_order, production_edition, selection_subset, validation_halves, MODES
 from .model import ShiftedAttentionModel
+from .replacement_sampling import SAMPLER_VERSION, epoch_budget, is_replacement
 from .resources import ResourceMeter,parameter_ledger
 
 
@@ -162,32 +165,13 @@ def save_checkpoint(path,model,opt,state,config,device):
     barrier()
 
 
-RANK_BALANCE_VERSION = "within-update-lpt-v1"
-
-
-def rank_offsets(records, block, world, effective):
-    """Canonical offsets in physical [rank, local draw] order, as in the six-GPU pilot."""
-    if len(block) != world * effective:
-        raise ValueError("rank balancing requires a complete global batch")
-    n = records["n"][block].astype(np.float64)
-    t = np.clip((records["il"][block].astype(np.float64) - 760) / (3*n + .65), 128., 2048.)
-    cost = (n+3) * t * (1 + n/192 + t/3072)
-    bins = [[] for _ in range(world)]
-    load = np.zeros(world, dtype=np.float64)
-    for offset in np.argsort(-cost, kind="stable"):
-        rank = int(load.argmin())
-        bins[rank].append(int(offset))
-        load[rank] += cost[offset]
-        if len(bins[rank]) == effective:
-            load[rank] = np.inf
-    return np.asarray(bins, dtype=np.int64)
-
-
 class RankIndices:
-    def __init__(self, records, seed, budget, cursor, rank, world, effective, *, balance=False):
+    def __init__(self, records, seed, budget, cursor, rank, world, effective, *, balance=False,
+                 config=None, microbatch=1):
         self.records,self.seed,self.budget = records,seed,budget
         self.cursor,self.rank,self.world,self.effective = cursor,rank,world,effective
         self.balance = balance
+        self.config, self.microbatch = config, microbatch
 
     def __iter__(self):
         pos=self.cursor
@@ -201,13 +185,15 @@ class RankIndices:
             while filled < batch_size:
                 generation, idx = divmod(pos+filled, size)
                 if generation!=epoch:
-                    order=consumption_order(self.records,self.seed,min(size,self.budget),generation)
+                    seats=epoch_budget(self.records,self.budget,generation)
+                    order=consumption_order(self.records,self.seed,seats,generation)
                     epoch=generation
                 take = min(size-idx, batch_size-filled)
                 block[filled:filled+take] = order[idx:idx+take]
                 filled += take
             if self.balance:
-                offsets = rank_offsets(self.records,block,self.world,self.effective)[self.rank]
+                offsets = rank_offsets(self.records, block, self.world, self.effective,
+                                       config=self.config, microbatch=self.microbatch)[self.rank]
                 for offset in offsets:
                     yield pos+int(offset), int(block[offset])
             else:
@@ -256,7 +242,7 @@ def prior_indices(table, seed, budget, cursor):
     offset=0
     for epoch,start in enumerate(range(0,cursor,len(table))):
         take=min(len(table),cursor-start)
-        result[offset:offset+take]=consumption_order(table,seed,min(budget,len(table)),epoch)[:take]
+        result[offset:offset+take]=consumption_order(table,seed,epoch_budget(table,budget,epoch),epoch)[:take]
         offset+=take
     return result
 
@@ -281,6 +267,7 @@ def run(args):
     plan = training_plan(args, world, config)
     effective = args.global_batch // world
     edition = None if args.fixture else production_edition(args.dataset)
+    balance_config = config if edition == REPLACEMENT_EDITION else None
     meter=ResourceMeter(device,perf_counter())
     if rank==0:
         print(json.dumps({"plan": plan}), flush=True)
@@ -310,8 +297,10 @@ def run(args):
                   loss_weights=[1.0,1.0,float(config.aux_reconstruction)])
     if edition:
         contract["training_edition"]=edition
+    if is_replacement(train.table):
+        contract["sampler_version"]=SAMPLER_VERSION
     if args.balance_ranks:
-        contract["rank_assignment"]=RANK_BALANCE_VERSION
+        contract["rank_assignment"]=SHAPE_BALANCE_VERSION if balance_config else RANK_BALANCE_VERSION
     if subset is not None:
         contract["selection_subset"]={k:subset[k] for k in ("version","source_windows","selected_windows","id_sha256")}
     latest=args.output/"latest.pt"
@@ -364,7 +353,7 @@ def run(args):
         atomic_json(args.output/"run.json",dict(contract=contract,plan=plan,versions=versions(),model_parameters=sum(
             p.numel() for p in model.parameters()),selection_windows=len(select),calibration_windows=len(cal)))
     sampler=RankIndices(train.table,args.seed,args.steps*args.global_batch,cursor,rank,world,effective,
-                        balance=args.balance_ranks)
+                        balance=args.balance_ranks, config=balance_config, microbatch=args.microbatch)
     loader=DataLoader(train,batch_size=args.microbatch,sampler=sampler,collate_fn=collate,
                       pin_memory=device.type=="cuda",num_workers=args.workers,
                       multiprocessing_context="spawn" if args.workers else None,

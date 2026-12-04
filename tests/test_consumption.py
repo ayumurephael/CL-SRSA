@@ -38,6 +38,20 @@ def test_repeat_visits_witnessed_events_and_known_slots(tmp_path):
         events=5,events_witnessed=3,windows=3,windows_witnessed=3,designated=3,designated_witnessed=1)
     assert by_layer["observation"]["windows_witnessed"] == 1
     assert report["cells"][0]["quality"]["no_visible_root"] == dict(count=0,denominator=3,fraction=0.)
+    table["recipe"] = 2
+    table["w"], table["t"], table["duration_bin"] = 8192, 1000, 5
+    for row, pos in zip(rows, (950,1000)):
+        row["primary_duration_bin"] = 5
+        row["recipe_audit"] = dict(recipe="sustained", w=8192, t=1000, positive=pos,
+                                   known=pos-10, known_labels=990, eroded=pos-266,
+                                   single_point=False, witnessed_first=True, role="high")
+    receipt.write_text(json.dumps(dict(rows=rows,public=path)))
+    geom_report = counts_by_cell(corpus,[1,0,0],released)
+    geom = geom_report["replacement_geometry"][0]
+    assert (geom["windows"], geom["t"], geom["known_labels"], geom["positive"], geom["known"]) == (3,3000,2970,2900,2870)
+    assert (geom["high_mixed"], geom["known_high_mixed"], geom["all_positive"]) == (2,2,1)
+    assert geom_report["sustained_roles"] == [dict(N=4,role="high",fault=True,windows=3)]
+    table["recipe"] = 0
     rows[0].pop("quality")
     rows[1].pop("quality")
     for row in rows:

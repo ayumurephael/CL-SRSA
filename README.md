@@ -27,10 +27,11 @@ with torch.inference_mode():
 
 ## Reproduce the six-GPU run
 
-Use Linux, NCCL, six BF16-capable H100s, the published pretraining corpus and Python 3.10+. Install a CUDA PyTorch distribution compatible with the host, then `python -m pip install -e '.[test]'`. The corpus directory contains the train, validation and test releases; their manifest hashes and the complete training command line are in [seed17.json](launch/seed17.json).
+Use Linux, NCCL, six BF16-capable H100s, the published pretraining corpus and Python 3.10+. Install a CUDA PyTorch distribution compatible with the host, then `python -m pip install -e '.[test]'`. The official replacement corpus has 2,016,000 training windows and uses the original validation, test and calibration data. Its training hash comes from the generator’s verified publication certificate at the root of the release. The seed-17 recipe records the frozen held-out hashes, historical arguments and native-window execution overrides. [Six-GPU recipe](launch/seed17.json)
 
 ```bash
-export CORPUS=/path/to/pretraining
+export CORPUS=/data1/zhangchen/2026-12-04/release-2016k-data-generator
+export SRSA_INDEX_CACHE=/data1/zhangchen/2026-12-04/reader-cache
 export CL_RUN=/path/to/experiments/dual-stream-cl-srsa-w256-v1
 commit=$(git rev-parse HEAD)
 bash launch/run.sh qa "$commit"
@@ -40,6 +41,8 @@ bash launch/run.sh train "$commit"
 # bash launch/run.sh resume "$commit"
 ```
 
-The profile and formal runs start with separate models and optimizer states. The profile uses a 2,048 × 128 stress update on every rank, a two-window clean evaluation at the same geometry, eight warm-up updates, and 36 frozen full updates drawn from the real corpus. The frozen groups index the 30,000-update seed-17 consumption order. Each update includes four single-window microbatches per rank, both views, three globally normalized losses, backpropagation, gradient clipping, NCCL synchronization and AdamW. Per-rank timing, shapes, memory and scores go into `acceptance/<git-sha>/updates.jsonl`; the weighted mean, p50, p90, maximum allocated/reserved bytes and a training-only time estimate go into `acceptance.json`. cuFFT/driver allocations outside the PyTorch allocator are not separately itemized. The launcher gates formal training on the matching SHA, test record, successful profile, identical resolved plan and corpus hashes.
+Wait for the generator to publish `COMPLETE.json` and use a fresh `CL_RUN` for each edition. The replacement profile runs an 8,192 × 128 dual-view training stress update per rank and a two-window 2,048 × 128 clean evaluation matching the frozen held-out geometry. The profile also runs eight warm-up updates and 36 probability-sampled full updates from the actual 30,000-update schedule, stratified by estimated compute. It records group IDs, stratum weights, memory, timing, resolved training plan and manifest hashes under `acceptance/<git-sha>/`. The launcher checks the commit, release, stress shapes, plan and corpus contents before training. The historical 1.68M edition retains its original stress shape and group list. The new profile and the production run use the same tile sizes, masked second view, decoder rematerialization and rank assignment.
+
+The seed-17 schedule visits 720,000 unique windows: 120,000 healthy and 480,000 faulty from the reference recipe, plus 24,000 healthy and 96,000 faulty from the sustained recipe. Sampling preserves channel width, eligible fault counts and modes, reference template/severity and duration/window-width representation within finite-budget strata. The four shuffled portions of the schedule distribute sparse strata over training. Within each update, six ranks use retained rows, channels, dual-view computation and FFT geometry to balance work. Every rank receives four windows, including full 4,096- and 8,192-row examples. After publication use `python -m shifted_attention.consumption --dataset "$CORPUS" --seed 17 --budget 720000 --output sampling.json` to inspect actual point supervision and root exposure.
 
 The official run trains from scratch for 30,000 updates at global batch 24, with 3,000 warm-up updates followed by cosine decay. It saves recovery checkpoints every 1,000 updates and selects on the full selection split at 8k, 16k, 24k and 30k, then calibrates and tests the selected checkpoint. Run artifacts live under `$CL_RUN/checkpoints/seed-17/`. Training and evaluation load the explicit CL architecture ID and configuration. See [benchmark protocols](BENCHMARKS.md) for downstream inference.

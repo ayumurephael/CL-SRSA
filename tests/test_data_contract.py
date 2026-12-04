@@ -54,7 +54,7 @@ def test_reader_checks_published_hash_and_rebuilds_missing_index(tmp_path):
                  audit_sha256=hashlib.sha256(b"{}").hexdigest())
     (tmp_path/"_SUCCESS").write_text(json.dumps(release))
     build_index(tmp_path)
-    meta=json.loads((tmp_path/"reader-index.json").read_text())
+    meta=json.loads((tmp_path/"reader-index-v4.json").read_text())
     indexed=tmp_path/meta["data"]
     indexed.unlink()
     build_index(tmp_path)

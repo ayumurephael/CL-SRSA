@@ -14,8 +14,9 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 
 from shifted_attention import train
-from shifted_attention.data import Corpus, atomic_json, collate, consumption_order
+from shifted_attention.data import Corpus, REPLACEMENT_EDITION, atomic_json, build_index, collate, consumption_order
 from shifted_attention.model import ShiftedAttentionModel
+from launch.release_profile import launch_arguments, profile_groups, release_contract
 
 
 HERE = Path(__file__).resolve().parent
@@ -23,9 +24,9 @@ INPUTS = ("values", "observed", "time", "channel_valid", "row_valid")
 GIB = 2 ** 30
 
 
-def stress_sample(rank):
+def stress_sample(rank, shape):
     gen = torch.Generator().manual_seed(17000 + rank)
-    t, n = 2048, 128
+    t, n = shape
     return dict(values=torch.randn(t, n, generator=gen), observed=torch.ones(t, n, dtype=torch.bool),
                 time=torch.arange(t, dtype=torch.float64), channel_valid=torch.ones(n, dtype=torch.bool),
                 Y=torch.arange(t) >= t // 2, Y_known=torch.ones(t, dtype=torch.bool),
@@ -74,7 +75,8 @@ def main():
     p.add_argument("--dataset", type=Path, required=True)
     args = p.parse_args()
     recipe = json.loads((HERE / "seed17.json").read_text())
-    opts = train.argument_parser().parse_args(recipe["arguments"])
+    contract = release_contract(args.dataset)
+    opts = train.argument_parser().parse_args(launch_arguments(contract))
     cfg = train.training_config(opts)
     rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(rank)
@@ -91,11 +93,14 @@ def main():
         raise RuntimeError("Unexpected model parameter count")
     net = DistributedDataParallel(model, device_ids=[rank], broadcast_buffers=False)
     opt = torch.optim.AdamW(model.decay_parameter_groups(.05), lr=3e-4, betas=(.9, .95), eps=1e-8)
+    if rank == 0:
+        build_index(args.dataset / "train")
+    dist.barrier(device_ids=[rank])
     table = Corpus(args.dataset / "train")
-    if table.meta["manifest_sha256"] != recipe["manifests"]["train"]:
+    if table.meta["manifest_sha256"] != contract["manifests"]["train"]:
         raise ValueError("Training release differs from the frozen benchmark")
     order = consumption_order(table.table, opts.seed, opts.steps * opts.global_batch)
-    groups = json.loads((HERE / "profile-groups.json").read_text())
+    groups = profile_groups(table.table, order[:opts.steps * opts.global_batch], opts.global_batch, contract, opts.seed, cfg)
     if len(groups) != 36 or len({g["group"] for g in groups}) != 36:
         raise ValueError("Invalid frozen benchmark schedule")
     updates = list(range(8)) + [g["group"] for g in groups]
@@ -103,12 +108,13 @@ def main():
     for group in updates:
         start = group * opts.global_batch
         block = order[start:start + opts.global_batch]
-        offsets = train.rank_offsets(table.table, block, 6, 4)[rank]
+        balance = dict(config=cfg, microbatch=opts.microbatch) if contract["edition"] == REPLACEMENT_EDITION else {}
+        offsets = train.rank_offsets(table.table, block, 6, 4, **balance)[rank]
         visits.extend((start + int(off), int(block[off])) for off in offsets)
     loader = DataLoader(table, sampler=visits, batch_size=1, collate_fn=collate, pin_memory=True,
                         num_workers=opts.workers, multiprocessing_context="spawn" if opts.workers else None)
     iterator = iter(loader)
-    samples = stress_sample(rank)
+    samples = stress_sample(rank, contract["train_shape"])
     stress = collate([samples])
     args.output.mkdir(parents=True, exist_ok=True)
     records = []
@@ -157,7 +163,7 @@ def main():
             net.eval()
             torch.cuda.reset_peak_memory_stats()
             with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
-                evaluation = collate([samples] * opts.eval_batch)
+                evaluation = collate([stress_sample(rank, contract["evaluation_shape"])] * opts.eval_batch)
                 pred = model(*(evaluation[k].to(device) for k in INPUTS))
                 for key in ("anomaly_logits", "root_logits"):
                     if not torch.isfinite(pred[key]).all():
@@ -175,7 +181,8 @@ def main():
         mean = float(np.average(durations, weights=[g["weight"] for g in groups]))
         summary = dict(passed=True, commit=args.commit, architecture_id=cfg.architecture_id,
                        plan=train.training_plan(opts, 6, cfg), warmup=8, measured=len(measured),
-                       stress_shape=[2048, 128], stress_bytes=maxima, mean_seconds=mean,
+                       release=contract, profile_groups=groups, stress_shape=contract["train_shape"],
+                       evaluation_shape=contract["evaluation_shape"], stress_bytes=maxima, mean_seconds=mean,
                        median_seconds=float(np.median(durations)), p90_seconds=float(np.percentile(durations, 90)),
                        measured_allocated=max(r["peak_allocated"] for x in measured for r in x["ranks"]),
                        measured_reserved=max(r["peak_reserved"] for x in measured for r in x["ranks"]),
