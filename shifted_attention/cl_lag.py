@@ -77,11 +77,12 @@ def _safe_origin(score):
     return torch.where(torch.isfinite(maxval), maxval, 0.)
 
 
-def _reduce_edges(fq, fk, fpi, fpj, eps, cost, valid, values, origin, scale, length):
+def _reduce_edges(fq, fk, fpi, fpj, eps, cost, valid, values, origin, scale, length, online=False):
     score = _score(fq, fk, fpi, fpj, eps, cost, valid, scale, length)
     # If there is a single donor tile, its maximum already is the global one.
     if origin is None:
-        origin = _safe_origin(score)
+        maximum = score.detach().amax((-2, -1))
+        origin = torch.where(torch.isfinite(maximum), maximum, 0.)
     weight = (score - origin[..., None, None]).exp()
     spectrum = torch.fft.rfft(weight.contiguous()).movedim(-1, -3)
     # Combine slots and receivers into the GEMM row axis so the donor spectrum
@@ -89,11 +90,29 @@ def _reduce_edges(fq, fk, fpi, fpj, eps, cost, valid, values, origin, scale, len
     b, h, k, freq, i, j = spectrum.shape
     matrix = spectrum.transpose(2, 3).reshape(b, h, freq, k*i, j)
     product = (matrix @ values).unflatten(-2, (k, i)).transpose(2, 3)
+    if online:
+        return weight.sum((-2, -1)), product, maximum
     return weight.sum((-2, -1)), product
 
 
+@torch.no_grad()
+def cached_geometry(mask, extent, dtype):
+    length, lag, inside, visible, fm = _geometry(mask, extent, dtype)
+    b,n,_ = visible.shape
+    support = None
+    if b*n*n*length <= 64*1024**2 and n > 1:
+        # The boolean eligibility is common to all head groups and blocks in
+        # this view. Compute in stripes to bound the temporary complex spectra.
+        support = torch.empty((b,n,n,length),device=mask.device,dtype=torch.bool)
+        ids = torch.arange(n,device=mask.device)
+        for i in _slices(n,8):
+            _, allowed = _support(fm[:,i],fm,ids[i],ids,lag,extent,length)
+            support[:,i] = allowed
+    return length,lag,inside,visible,fm,support
+
+
 def _align_group(rq, rk, logits, key, value, theta_eps, theta_pos, theta_neg,
-                 visible, inside, fm, extent, lag, length, itile, jtile, remat):
+                 visible, inside, fm, extent, lag, length, itile, jtile, remat, support=None, online=False):
     b,h,k,n,p,d = rq.shape
     dtype = fm.real.dtype
     fq, fk, fp = _route_spectra(rq, rk, logits, visible, length, dtype)
@@ -111,27 +130,41 @@ def _align_group(rq, rk, logits, key, value, theta_eps, theta_pos, theta_neg,
         # Only cache the current receiver stripe, not a dense full edge cube.
         donor_tiles = []
         for j in _slices(n, jtile):
-            _, valid = _support(fm[:,i], fm[:,j], ids[i], ids[j], lag, extent, length)
+            if support is None:
+                _, valid = _support(fm[:,i], fm[:,j], ids[i], ids[j], lag, extent, length)
+            else:
+                valid = support[:,i,j]
             donor_tiles.append((j, valid))
         fqi = fq[...,i,:]
         fpi = fp[...,i,:]
         origin = None
-        if len(donor_tiles) > 1:
+        if len(donor_tiles) > 1 and not online:
             with torch.no_grad():
                 for j, valid in donor_tiles:
                     score = _score(fqi, fk[...,j,:], fpi, fp[...,j,:], eps, cost, valid, scale, length)
                     maximum = score.amax((-2, -1))
                     origin = maximum if origin is None else torch.maximum(origin, maximum)
                 origin = torch.where(torch.isfinite(origin), origin, 0.)
-        den = numerator = None
+        den = numerator = previous = None
         for j, valid in donor_tiles:
             args = (fqi, fk[...,j,:], fpi, fp[...,j,:], eps, cost, valid,
-                    fv[...,j,:], origin, scale, length)
+                    fv[...,j,:], origin, scale, length, online)
             if remat and torch.is_grad_enabled():
-                delta, product = checkpoint(_reduce_edges, *args, use_reentrant=False,
-                                            preserve_rng_state=False)
+                parts = checkpoint(_reduce_edges, *args, use_reentrant=False, preserve_rng_state=False)
             else:
-                delta, product = _reduce_edges(*args)
+                parts = _reduce_edges(*args)
+            delta, product = parts[:2]
+            if online:
+                maximum = parts[2]
+                if previous is not None:
+                    merged = torch.maximum(previous,maximum)
+                    shift = torch.where(torch.isfinite(merged),merged,0.)
+                    a,c = (previous-shift).exp(),(maximum-shift).exp()
+                    # Normalizers [B,H,K,I], complex spectra [B,H,K,F,I,D].
+                    den,delta = den*a,delta*c
+                    numerator,product = numerator*a.unsqueeze(3).unsqueeze(-1),product*c.unsqueeze(3).unsqueeze(-1)
+                    maximum = merged
+                previous = maximum
             den = delta if den is None else den + delta
             numerator = product if numerator is None else numerator + product
         # [B,H,K,F,I,2e+2] -> [B,H,I,K,P,2e+2]. Convolution uses no conjugate.
@@ -148,7 +181,8 @@ def _align_group(rq, rk, logits, key, value, theta_eps, theta_pos, theta_neg,
 
 def align_lagged_slots(rq, rk, salience_logits, key, value, source_visible,
                        patch_extent, theta_eps, theta_pos, theta_neg, *,
-                       head_tile=1, receiver_tile=8, donor_tile=16, rematerialize=True):
+                       head_tile=1, receiver_tile=8, donor_tile=16, rematerialize=True,
+                       geometry=None, online=False):
     """Compute aligned K,V [B,H,N,K,P,e] and boolean eligibility [B,H,N,K,P].
 
     `patch_extent` counts structural grid positions (including interior holes).
@@ -166,12 +200,13 @@ def align_lagged_slots(rq, rk, salience_logits, key, value, source_visible,
         return y, y, torch.zeros(y.shape[:-1], device=y.device, dtype=torch.bool)
     with torch.autocast(device_type=rq.device.type, enabled=False):
         extent = patch_extent.to(rq.device)
-        length, lag, inside, visible, fm = _geometry(source_visible, extent, dtype)
+        length, lag, inside, visible, fm, support = (geometry if geometry is not None
+            else (*_geometry(source_visible, extent, dtype),None))
         mixed, masks = [], []
         for g in _slices(h, head_tile):
             args = (rq[:,g],rk[:,g],salience_logits[:,g],key[:,g],value[:,g],
                     theta_eps[g],theta_pos[g],theta_neg[g],visible,inside,fm,extent,
-                    lag,length,receiver_tile,donor_tile,rematerialize)
+                    lag,length,receiver_tile,donor_tile,rematerialize,support,online)
             if rematerialize and torch.is_grad_enabled() and head_tile < h:
                 # Recompute spectra per head group on backward, so forward
                 # need not retain the spectra of every head in every layer.

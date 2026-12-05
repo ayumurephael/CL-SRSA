@@ -21,12 +21,12 @@ class ResourceMeter:
                         supervised_forward_gemm_flops=0,auxiliary_encoder_gemm_flops=0,
                         auxiliary_decoder_gemm_flops=0,masked_reconstruction_patches=0,
                         job_seconds=0.,job_gpu_hours=0.,peak_allocated_bytes=0,peak_reserved_bytes=0,
-                        unmeasured_prefix_windows=0)
+                        extra_tokenizer_forward_gemm_flops=0,unmeasured_prefix_windows=0)
         self.job_start=start_time if start_time is not None else perf_counter()
         self.train_start=None
         self.rows=0
         self.windows=0
-        self.compute=[0,0,0,0]
+        self.compute=[0,0,0,0,0]
 
     def train(self):
         self.train_start=perf_counter()
@@ -40,16 +40,19 @@ class ResourceMeter:
         if self.device.type=="cuda":
             torch.cuda.synchronize(self.device)
 
-    def count_forwards(self,batches,config,selected_patch_counts=None):
+    def count_forwards(self,batches,config,selected_patch_counts=None, *, kinds=None):
         if config.aux_reconstruction and selected_patch_counts is None:
             raise ValueError("Pass the realized number of selected patches per microbatch")
         counts = selected_patch_counts if selected_patch_counts is not None else [0]*len(batches)
         if len(counts) != len(batches):
             raise ValueError("Expected one selected count per microbatch")
-        for b, selected in zip(batches,counts):
+        for b, selected, kind in zip(batches,counts,kinds if kinds is not None else ["joint"]*len(batches),strict=True):
             batch,rows,channels=b["values"].shape
             cost = forward_flops(config,batch,rows,channels,selected)
-            for i,value in enumerate((cost["total"], cost["auxiliary_encoder"], cost["auxiliary_decoder"], selected)):
+            values=(cost["total"] if kind!="masked" else 0, cost["auxiliary_encoder"] if kind!="clean" else 0,
+                    cost["auxiliary_decoder"] if kind!="clean" else 0, selected if kind!="clean" else 0,
+                    cost["tokenizer"] if kind=="masked" else 0)
+            for i,value in enumerate(values):
                 self.compute[i] += value
 
     def _reduce(self,items,op):
@@ -71,10 +74,10 @@ class ResourceMeter:
         if dist.is_available() and dist.is_initialized():
             dist.all_reduce(flops)
         fields = ("supervised_forward_gemm_flops", "auxiliary_encoder_gemm_flops",
-                  "auxiliary_decoder_gemm_flops", "masked_reconstruction_patches")
+                  "auxiliary_decoder_gemm_flops", "masked_reconstruction_patches","extra_tokenizer_forward_gemm_flops")
         for key,value in zip(fields,flops.tolist()):
             self.state[key] += value
-        self.compute=[0,0,0,0]
+        self.compute=[0,0,0,0,0]
         self.rows=self.windows=0
         self.train_start=None
 
@@ -95,6 +98,6 @@ class ResourceMeter:
     def report(self):
         wall=self.state["training_seconds"]
         joint = sum(self.state[k] for k in ("supervised_forward_gemm_flops","auxiliary_encoder_gemm_flops","auxiliary_decoder_gemm_flops"))
-        return dict(self.state,joint_forward_gemm_flops=joint,training_real_rows_per_second=self.state["training_rows"]/wall if wall else None,
+        return dict(self.state,joint_forward_gemm_flops=joint+self.state["extra_tokenizer_forward_gemm_flops"],training_real_rows_per_second=self.state["training_rows"]/wall if wall else None,
                     device=str(self.device),gpu=torch.cuda.get_device_name(self.device) if self.device.type=="cuda" else None,
                     timing_scope="training includes I/O, gradient accumulation and updates; job additionally includes validation and test; prefix through committed checkpoints only")

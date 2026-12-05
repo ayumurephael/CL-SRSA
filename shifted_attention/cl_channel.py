@@ -7,6 +7,7 @@ from torch.nn import functional as F
 
 from .attention import StateLinear, accumulation_dtype, bf16_autocast, masked_rows
 from .cl_lag import align_lagged_slots
+from .lag_vjp import read_lag
 
 
 class ConvolutionalLagAttention(nn.Module):
@@ -14,6 +15,7 @@ class ConvolutionalLagAttention(nn.Module):
         super().__init__()
         s, h, k = config.stream_width, config.relation_heads, config.route_slots
         self.config = config
+        self.fast = False
         self.heads, self.slots, self.head_dim = h, k, s // h
         self.route_dim, self.radius = config.route_dim, config.lag_radius
         self.q_proj = StateLinear(s, s, bias=False)
@@ -54,15 +56,17 @@ class ConvolutionalLagAttention(nn.Module):
         donor_time = indices.repeat(self.slots)
         live = live.unsqueeze(-2)
         nonempty = live.any(-1, keepdim=True)
-        size = self.config.source_chunk_size
+        size = max(512,self.config.source_chunk_size) if self.fast else self.config.source_chunk_size
         output = []
-        for start in range(0,p,self.config.time_chunk_size):
-            t = slice(start,min(start+self.config.time_chunk_size,p))
+        query_tile = max(256,self.config.time_chunk_size) if self.fast else self.config.time_chunk_size
+        for start in range(0,p,query_tile):
+            t = slice(start,min(start+query_tile,p))
             q = query[:,:,t]
             def bias(a,b):
                 lag = indices[t,None] - donor_time[None,a:b]
-                return self.lag_bias[:,lag.clamp(-self.radius,self.radius)+self.radius]
-            if kp <= size:
+                offset = lag.clamp(-self.radius,self.radius)+self.radius
+                return read_lag(self.lag_bias,offset) if self.fast else self.lag_bias[:,offset]
+            if kp <= self.config.source_chunk_size:
                 # SDPA can safely evaluate an empty row on dummy keys, then discard it.
                 mask = bias(0,kp).unsqueeze(0).masked_fill(~(live | ~nonempty), -torch.inf)
                 out = F.scaled_dot_product_attention(q,key,value,attn_mask=mask.to(q.dtype),dropout_p=0.)
@@ -87,7 +91,7 @@ class ConvolutionalLagAttention(nn.Module):
             output.append(numerator / torch.where(denominator > 0,denominator,1.))
         return torch.cat(output,-2)
 
-    def forward(self, z, c_prev, query_valid, source_visible, patch_extent):
+    def forward(self, z, c_prev, query_valid, source_visible, patch_extent, geometry=None, rematerialize=None):
         b,n,p,s = z.shape
         if c_prev.shape != z.shape or query_valid.shape != (b,n,p) or source_visible.shape != (b,n,p):
             raise ValueError("Expected [B,N,P,s] streams and [B,N,P] masks")
@@ -107,15 +111,24 @@ class ConvolutionalLagAttention(nn.Module):
         value = heads(self.v_proj(torch.cat((z,self.value_norm(c_prev)),dim=-1)))
         rq, rk, salience = self._routes(z)
         cfg = self.config
+        head,receiver,donor = cfg.lag_head_tile,cfg.lag_receiver_tile,cfg.lag_donor_tile
+        if self.fast:
+            # Bound head-group spectra and the [H,K,I,J,2P] edge stripe separately.
+            freq = (1 << (2*p-2).bit_length())//2+1
+            head = max(1,min(self.heads, 2**23//(b*n*freq*(2*self.route_dim+2*self.head_dim+2))))
+            receiver = min(n,32)
+            donor = min(n, max(4,2**22//(b*head*self.slots*receiver*(2*freq))))
         ka, va, live = align_lagged_slots(
             rq,rk,salience,key,value,source_visible,patch_extent,self.theta_eps,self.theta_pos,self.theta_neg,
-            head_tile=cfg.lag_head_tile,receiver_tile=cfg.lag_receiver_tile,donor_tile=cfg.lag_donor_tile,
-            rematerialize=cfg.checkpoint_blocks and self.training and torch.is_grad_enabled())
+            head_tile=head,receiver_tile=receiver,donor_tile=donor,geometry=geometry,online=self.fast,
+            rematerialize=(cfg.checkpoint_blocks if rematerialize is None else rematerialize)
+                          and self.training and torch.is_grad_enabled())
         dtype = torch.bfloat16 if bf16_autocast(z) else z.dtype
         chunks = []
         with torch.autocast(device_type=z.device.type, enabled=False):
-            for start in range(0,n,cfg.channel_chunk_size):
-                i = slice(start,min(start+cfg.channel_chunk_size,n))
+            chunk = min(64,max(1,2**25//(b*self.heads*self.slots*p*p))) if self.fast else cfg.channel_chunk_size
+            for start in range(0,n,chunk):
+                i = slice(start,min(start+chunk,n))
                 def pack(x):
                     return x[:,:,i].transpose(1,2).flatten(0,1)
                 queries = pack(q).to(dtype)

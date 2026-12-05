@@ -11,6 +11,7 @@ from torch.utils.checkpoint import checkpoint
 from .attention import MultiHeadAttention, StateLinear, masked_rows
 from .config import ModelConfig
 from .cl_channel import ConvolutionalLagAttention
+from .cl_lag import cached_geometry
 
 
 class CorrectedProjection(nn.Module):
@@ -75,14 +76,15 @@ class DualStreamBlock(nn.Module):
         self.t_ff = feed_forward(s)
         self.c_ff = feed_forward(s, bias=False)
 
-    def forward(self, temporal, relational, query_valid, source_visible, patch_extent):
+    def forward(self, temporal, relational, query_valid, source_visible, patch_extent, geometry=None, rematerialize=None):
         time_input = self.time_norm(temporal).flatten(0, 1)
         query = query_valid.flatten(0, 1)
         source = source_visible.flatten(0, 1)
         context = self.time_attention(time_input, time_input, source, query)
         a = masked_rows(temporal + context.reshape_as(temporal), query_valid)
         z = masked_rows(self.channel_norm(a), query_valid)
-        evidence = self.channel_attention(z, relational, query_valid, source_visible, patch_extent)
+        evidence = self.channel_attention(z, relational, query_valid, source_visible, patch_extent,
+                                          geometry=geometry, rematerialize=rematerialize)
         b = masked_rows(relational + evidence, query_valid)
         temporal = masked_rows(a + self.t_ff(self.t_ff_norm(a)), query_valid)
         relational = masked_rows(b + self.c_ff(self.c_ff_norm(b)), query_valid)
@@ -113,9 +115,13 @@ class SeedPool(nn.Module):
 
 
 class CLSRSA(nn.Module):
-    def __init__(self, config=None):
+    def __init__(self, config=None, *, execution_profile="recipe", activation_extra_gib=0):
         super().__init__()
         self.config = cfg = config or ModelConfig()
+        if execution_profile not in ("recipe","cl-fast-v1") or activation_extra_gib < 0:
+            raise ValueError("Invalid CL execution profile or activation budget")
+        self.fast = execution_profile == "cl-fast-v1"
+        self.activation_extra_gib = activation_extra_gib
         w, s, d = cfg.patch_width, cfg.stream_width, cfg.final_width
         self.tokenizer = CorrectedProjection(3*w, s)
         self.blocks = nn.ModuleList(DualStreamBlock(cfg) for _ in range(cfg.blocks))
@@ -146,6 +152,7 @@ class CLSRSA(nn.Module):
                 nn.init.zeros_(m.correction.weight)
                 nn.init.zeros_(m.correction.bias)
             if isinstance(m, ConvolutionalLagAttention):
+                m.fast = self.fast
                 nn.init.zeros_(m.salience.weight)
 
     def remove_reconstruction_head(self):
@@ -166,6 +173,9 @@ class CLSRSA(nn.Module):
         ]
 
     def tokenize(self, values, observed, time, channel_valid, row_valid=None):
+        return self._tokenize_with_positions(values,observed,time,channel_valid,row_valid)[:3]
+
+    def _tokenize_with_positions(self, values, observed, time, channel_valid, row_valid=None):
         if values.ndim != 3 or min(values.shape) < 1 or observed.shape != values.shape:
             raise ValueError("Expected nonempty values and observed tensors [batch,time,channel].")
         b, t, c = values.shape
@@ -188,11 +198,11 @@ class CLSRSA(nn.Module):
         patch_input = torch.cat((x_patch, obs_patch.to(clean.dtype), row_patch.to(clean.dtype)), dim=-1)
         z = self.tokenizer(patch_input)
         pos = patch_positions(F.pad(time, (0,pad)), rows, w, z.shape[-1])
-        return masked_rows(z + pos[:, None].to(z.dtype), valid), valid, observed_padded
+        return masked_rows(z + pos[:, None].to(z.dtype), valid), valid, observed_padded, pos
 
     def _run(self, fn, *args, rematerialize):
         if rematerialize and self.training and torch.is_grad_enabled():
-            return checkpoint(fn, *args, use_reentrant=False)
+            return checkpoint(fn, *args, use_reentrant=False,preserve_rng_state=not self.fast)
         return fn(*args)
 
     def physical_patch_extent(self, row_valid):
@@ -204,9 +214,20 @@ class CLSRSA(nn.Module):
 
     def encode(self, tokens, query_valid, source_visible, patch_extent):
         temporal, relational = tokens, torch.zeros_like(tokens)
+        geometry = None
+        remat = self.config.checkpoint_blocks
+        if self.fast:
+            b,n,p = query_valid.shape
+            if n>1:
+                geometry = cached_geometry(source_visible,patch_extent,
+                    torch.float64 if tokens.dtype==torch.float64 else torch.float32)
+            # CL edge activations are quadratic in N, and the FFT may pad P to
+            # the next power of two. Only retain complete graphs for small shapes.
+            if self.activation_extra_gib >= 2 and b*n*p<=1024 and b*n*n*p<=32768 and p<=256:
+                remat = False
         for block in self.blocks:
             temporal, relational = self._run(block, temporal, relational, query_valid, source_visible, patch_extent,
-                                              rematerialize=self.config.checkpoint_blocks)
+                                              geometry,remat,rematerialize=remat)
         return masked_rows(torch.cat((self.t_final(temporal), self.c_final(relational)), dim=-1), query_valid)
 
     def _encode_clean(self, values, observed, time, channel_valid, row_valid):
@@ -243,13 +264,14 @@ class CLSRSA(nn.Module):
         logits = self.point_score(summarised).reshape(b,p*w)
         return torch.where(valid.any(-1).reshape(b,p*w), logits, 0.0)
 
-    def _reconstruction_sum(self,tokens,valid,selected,values,observed_pad,time,row_valid,patch_extent):
+    def _reconstruction_sum(self,tokens,valid,selected,values,observed_pad,time,row_valid,patch_extent,pos=None):
         if selected.shape != valid.shape or selected.dtype != torch.bool:
             raise ValueError("reconstruction mask must be boolean [B,C,P]")
         selected = selected & valid
         w, d = self.config.patch_width, self.config.final_width
         pad = (-values.shape[1]) % w
-        pos = patch_positions(F.pad(time,(0,pad)),F.pad(row_valid,(0,pad)),w,tokens.shape[-1])
+        if pos is None:
+            pos = patch_positions(F.pad(time,(0,pad)),F.pad(row_valid,(0,pad)),w,tokens.shape[-1])
         masked = (pos[:,None].to(tokens.dtype) + self.mask_embedding.to(tokens.dtype))
         memory = self.encode(torch.where(selected[...,None],masked,tokens), valid, valid & ~selected, patch_extent)[selected]
         observed = observed_pad.unflatten(-1,(-1,w))[selected]
@@ -267,14 +289,23 @@ class CLSRSA(nn.Module):
                  for i in range(0,max(1,len(memory)),stride)]
         return torch.stack(terms).sum()
 
-    def forward(self, values, observed, time, channel_valid, row_valid=None, reconstruction_mask=None):
+    def forward(self, values, observed, time, channel_valid, row_valid=None, reconstruction_mask=None, *,
+                reconstruction_only=False):
         """Return logits and validity. Invalid logits are neutral placeholders.
 
         For scores use where(valid, sigmoid(logits), 0), preserving all benchmark
         rows and eligible candidates. time is the physical clock, not a row index.
         """
-        encoded,tokens,valid,observed_pad,rows,patch_extent = self._encode_clean(
-            values,observed,time,channel_valid,row_valid)
+        rows = torch.ones_like(time,dtype=torch.bool) if row_valid is None else row_valid.bool()
+        tokens,valid,observed_pad,pos = self._tokenize_with_positions(values,observed,time,channel_valid,rows)
+        patch_extent = self.physical_patch_extent(rows)
+        cached_pos = pos if self.fast and not time.requires_grad else None
+        if reconstruction_only:
+            if reconstruction_mask is None or not self.config.aux_reconstruction:
+                raise ValueError("Reconstruction view requires its mask and decoder")
+            return {"reconstruction_sse": self._reconstruction_sum(tokens,valid,reconstruction_mask,values,
+                observed_pad,time,rows,patch_extent,cached_pos)}
+        encoded = self.encode(tokens,valid,valid,patch_extent)
         root_logits, root_valid = self.root_head(encoded, valid)
         w, chunk = self.config.patch_width, self.config.patch_chunk_size
         point_scores = []
@@ -291,7 +322,7 @@ class CLSRSA(nn.Module):
             if not self.config.aux_reconstruction:
                 raise ValueError("the reconstruction control must be enabled in ModelConfig")
             output["reconstruction_sse"] = self._reconstruction_sum(
-                tokens, valid, reconstruction_mask, values, observed_pad, time, rows, patch_extent)
+                tokens, valid, reconstruction_mask, values, observed_pad, time, rows, patch_extent,cached_pos)
         return output
 
 

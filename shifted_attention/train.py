@@ -28,6 +28,9 @@ from .data import Corpus, atomic_json, build_index, collate, consumption_order, 
 from .model import ShiftedAttentionModel
 from .replacement_sampling import SAMPLER_VERSION, epoch_budget, is_replacement
 from .resources import ResourceMeter,parameter_ledger
+from . import view_training as views
+from .view_schedule import make_plan,policy_digest
+from .throughput import fresh_output, ThroughputMeasurement
 
 
 def masks(batch):
@@ -167,13 +170,14 @@ def save_checkpoint(path,model,opt,state,config,device):
 
 class RankIndices:
     def __init__(self, records, seed, budget, cursor, rank, world, effective, *, balance=False,
-                 config=None, microbatch=1):
+                 config=None, microbatch=1, view_policy=None):
         self.records,self.seed,self.budget = records,seed,budget
         self.cursor,self.rank,self.world,self.effective = cursor,rank,world,effective
+        self.view_policy = view_policy
         self.balance = balance
         self.config, self.microbatch = config, microbatch
 
-    def __iter__(self):
+    def blocks(self):
         pos=self.cursor
         size=len(self.records)
         epoch=-1
@@ -191,7 +195,16 @@ class RankIndices:
                 take = min(size-idx, batch_size-filled)
                 block[filled:filled+take] = order[idx:idx+take]
                 filled += take
-            if self.balance:
+            yield pos, block
+            pos += batch_size
+
+    def __iter__(self):
+        for pos, block in self.blocks():
+            if self.view_policy:
+                phase, plan = make_plan(self.records, block, self.config, self.view_policy["cards"])
+                for slot, kind in plan[self.rank]:
+                    yield pos+slot, int(block[slot]), kind, phase
+            elif self.balance:
                 offsets = rank_offsets(self.records, block, self.world, self.effective,
                                        config=self.config, microbatch=self.microbatch)[self.rank]
                 for offset in offsets:
@@ -199,7 +212,6 @@ class RankIndices:
             else:
                 begin = self.rank*self.effective
                 yield from map(int,block[begin:begin+self.effective])
-            pos += batch_size
 
 
 def canonical_visits(physical, first_ordinal):
@@ -265,13 +277,34 @@ def run(args):
     rank,world=rank_info()
     config = training_config(args)
     plan = training_plan(args, world, config)
+    probe_updates=getattr(args,"throughput_updates",0)
+    probe_checkpoint=getattr(args,"throughput_from_checkpoint",None)
+    if probe_updates<0 or (probe_checkpoint is not None and not probe_updates):
+        raise ValueError("an explicit probe checkpoint requires a positive --throughput-updates")
+    if probe_updates and args.resume:
+        raise ValueError("use --throughput-from-checkpoint and a fresh probe output")
+    if probe_checkpoint is not None and not probe_checkpoint.is_file():
+        raise FileNotFoundError(probe_checkpoint)
     effective = args.global_batch // world
     edition = None if args.fixture else production_edition(args.dataset)
     balance_config = config if edition == REPLACEMENT_EDITION else None
+    view_path = getattr(args, "view_policy", None)
+    policy = views.read_policy(view_path) if view_path else None
+    if policy:
+        plan["view_policy"] = policy
+        plan["microtasks_per_rank"] = {"joint":4, "mixed":5}
+        if edition != REPLACEMENT_EDITION and not args.fixture:
+            raise ValueError("view scheduling requires the replacement release")
+        if plan["activation_extra_gib_by_rank"] != policy["activation_extra_gib"]:
+            raise ValueError("activation budgets differ from the qualified view policy")
+        views.admit(policy,rank,device)
     meter=ResourceMeter(device,perf_counter())
     if rank==0:
         print(json.dumps({"plan": plan}), flush=True)
-    args.output.mkdir(parents=True,exist_ok=True)
+    if probe_updates:
+        fresh_output(args.output,rank)
+    else:
+        args.output.mkdir(parents=True,exist_ok=True)
     if rank==0:
         for split in ("train","validation","test"):
             build_index(args.dataset/split)
@@ -286,7 +319,9 @@ def run(args):
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
-    model=ShiftedAttentionModel(config).to(device)
+    runtime_config = config
+    model=ShiftedAttentionModel(runtime_config,activation_extra_gib=plan["activation_extra_gib_by_rank"][rank],
+                                execution_profile=plan["execution_profile"]).to(device)
     opt=torch.optim.AdamW(model.decay_parameter_groups(.05),lr=3e-4,betas=(.9,.95),eps=1e-8)
     net=DistributedDataParallel(model,device_ids=[local] if device.type=="cuda" else None,
                                 broadcast_buffers=False) if world>1 else model
@@ -301,9 +336,13 @@ def run(args):
         contract["sampler_version"]=SAMPLER_VERSION
     if args.balance_ranks:
         contract["rank_assignment"]=SHAPE_BALANCE_VERSION if balance_config else RANK_BALANCE_VERSION
+    native_contract = dict(contract)
+    if policy:
+        contract["rank_assignment"] = "guarded-views:" + policy_digest(policy["cards"])
     if subset is not None:
+        native_contract["selection_subset"] = {k:subset[k] for k in ("version","source_windows","selected_windows","id_sha256")}
         contract["selection_subset"]={k:subset[k] for k in ("version","source_windows","selected_windows","id_sha256")}
-    latest=args.output/"latest.pt"
+    latest=probe_checkpoint if probe_checkpoint is not None else args.output/"latest.pt"
     best=args.output/"best.pt"
     cursor=step=empty=0
     best_score=None
@@ -311,11 +350,15 @@ def run(args):
     physical_slots=np.empty(0,dtype=np.uint32)
     reconstructed_prefix=0
     counts=np.zeros((129,7,4,3),dtype=np.int64)
+    saved_view = None
+    if args.resume and not latest.is_file():
+        raise FileNotFoundError(f"missing checkpoint for --resume: {latest}")
     if latest.exists():
-        if not args.resume:
+        if not args.resume and probe_checkpoint is None:
             raise FileExistsError(f"{latest} exists; pass --resume")
         saved=torch.load(latest,map_location="cpu",weights_only=False)
-        check_checkpoint_contract(saved,contract)
+        expected_contract = native_contract if policy and "view_receipt" not in saved else contract
+        check_checkpoint_contract(saved,expected_contract)
         if ModelConfig.from_checkpoint(saved["model_config"]) != config:
             raise ValueError("checkpoint model metadata differs from training configuration")
         model.load_state_dict(saved["model"], strict=True)
@@ -327,7 +370,9 @@ def run(args):
         else:
             meter.state["unmeasured_prefix_windows"]=cursor
         if rank==0:
-            if args.balance_ranks:
+            if policy:
+                saved_view = {k:saved[k] for k in ("view_receipt","physical_slots","consumed_indices") if k in saved}
+            elif args.balance_ranks:
                 physical_slots=saved["physical_slots"]
                 if len(physical_slots)!=cursor:
                     raise ValueError("saved rank assignment ledger does not match sampler cursor")
@@ -353,8 +398,15 @@ def run(args):
         atomic_json(args.output/"run.json",dict(contract=contract,plan=plan,versions=versions(),model_parameters=sum(
             p.numel() for p in model.parameters()),selection_windows=len(select),calibration_windows=len(cal)))
     sampler=RankIndices(train.table,args.seed,args.steps*args.global_batch,cursor,rank,world,effective,
-                        balance=args.balance_ranks, config=balance_config, microbatch=args.microbatch)
-    loader=DataLoader(train,batch_size=args.microbatch,sampler=sampler,collate_fn=collate,
+                        balance=args.balance_ranks, config=config if policy else balance_config, microbatch=args.microbatch,
+                        view_policy=policy)
+    ledger = views.ViewLedger(sampler.blocks(),train.table,config,policy) if policy else None
+    if saved_view is not None:
+        expected = prior_indices(train.table,args.seed,args.steps*args.global_batch,cursor)
+        ledger.restore(saved_view,expected)
+        del saved_view
+    loader=DataLoader(views.ViewWindows(train) if policy else train,batch_size=args.microbatch,sampler=sampler,
+                      collate_fn=views.collate_view if policy else collate,
                       pin_memory=device.type=="cuda",num_workers=args.workers,
                       multiprocessing_context="spawn" if args.workers else None,
                       persistent_workers=args.workers>0,generator=torch.Generator().manual_seed(args.seed+rank))
@@ -362,17 +414,22 @@ def run(args):
     local_exposure=np.zeros_like(counts)
     local_consumed=[]
     session_start_step = step
+    measurement=ThroughputMeasurement(args,device,rank,world,step) if probe_updates else None
     meter.train()
     while step<args.steps:
         step_started = perf_counter()
-        microbatches=[next(iterator) for _ in range(effective//args.microbatch)]
+        phase,kinds,microbatches=views.read_update(iterator,effective//args.microbatch,policy is not None)
+        if policy:
+            model.activation_extra_gib = 0 if phase=="joint" else plan["activation_extra_gib_by_rank"][rank]
         for micro_idx,batch in enumerate(microbatches):
             if not args.balance_ranks:
                 first = cursor+rank*effective+micro_idx*args.microbatch
                 batch["ordinal"]=torch.arange(first,first+len(batch["index"]))
-        meter.count(microbatches)
+        clean_batches=[b for kind,b in zip(kinds,microbatches) if kind!="masked"]
+        meter.count(clean_batches)
         valid_cpu=[masks(batch) for batch in microbatches]
-        numbers=sum(torch.stack([mask.sum() for mask in m]) for m in valid_cpu).to(device)
+        numbers=sum((torch.stack([mask.sum() for mask in m]) for kind,m in zip(kinds,valid_cpu)
+                     if kind!="masked"),torch.zeros(2,dtype=torch.int64)).to(device)
         aux_masks=[None]*len(microbatches)
         if config.aux_reconstruction:
             chosen=[]
@@ -380,13 +437,18 @@ def run(args):
                 passes=(batch["ordinal"]//len(train)).tolist()
                 ids=[int(bytes(train.table[int(j)]["id"]),16) for j in batch["index"].tolist()]
                 chosen.append(reconstruction_coordinates(batch,config.patch_width,args.seed,passes,ids,report=True))
-            aux_masks=[draw[0].to(device,non_blocking=True) for draw in chosen]
-            numbers=torch.cat((numbers,sum(draw[1] for draw in chosen).reshape(1).to(device)))
-            mask_stats=sum(draw[2] for draw in chosen).to(device)
+            aux_masks=[draw[0].to(device,non_blocking=True) if kind!="clean" else None for draw,kind in zip(chosen,kinds)]
+            masked_draws=[draw for draw,kind in zip(chosen,kinds) if kind!="clean"]
+            masked_count=sum((draw[1] for draw in masked_draws),torch.zeros((),dtype=torch.int64))
+            numbers=torch.cat((numbers,masked_count.reshape(1).to(device)))
+            mask_stats=sum((draw[2] for draw in masked_draws),torch.zeros(4,dtype=torch.int64)).to(device)
+            if ledger:
+                ledger.observe(phase,microbatches,kinds,chosen)
         reduce_sum(numbers)
         cursor+=args.global_batch
-        for batch in microbatches:
-            local_consumed.extend(zip(batch["ordinal"].tolist(),batch["index"].tolist()))
+        for batch in clean_batches:
+            if not ledger:
+                local_consumed.extend(zip(batch["ordinal"].tolist(),batch["index"].tolist()))
             for i,idx in enumerate(batch["index"].tolist()):
                 row=train.table[idx]
                 known=(batch["R"][i]&batch["R_known"][i]&batch["E"][i]&batch["channel_valid"][i]).sum().item()
@@ -398,7 +460,7 @@ def run(args):
             continue
         weights=task_weights(numbers,world)
         meter.count_forwards(microbatches,config,
-                             [int(item[0].sum()) for item in chosen] if config.aux_reconstruction else None)
+                             [int(item[0].sum()) for item in chosen] if config.aux_reconstruction else None,kinds=kinds)
         rate=learning_rate(step+1,args.steps,args.warmup)
         for group in opt.param_groups:
             group["lr"]=rate
@@ -410,9 +472,22 @@ def run(args):
             sync=net.no_sync() if world>1 and i+1<len(microbatches) else nullcontext()
             with sync:
                 with torch.autocast(device.type,dtype=torch.bfloat16,enabled=device.type=="cuda"):
+                    kw = {"reconstruction_only":True} if kinds[i]=="masked" else {}
                     result=net(*(batch[k] for k in ("values","observed","time","channel_valid","row_valid")),
-                               reconstruction_mask=aux_masks[i])
-                loss,subtotal=scaled_loss(result,batch,valid,weights)
+                               reconstruction_mask=aux_masks[i], **kw)
+                if kinds[i]=="masked":
+                    sse=result["reconstruction_sse"].float().reshape(())
+                    loss=sse*weights[2]
+                    subtotal=torch.stack((sse.new_zeros(()),sse.new_zeros(()),sse.detach()))
+                elif kinds[i]=="clean":
+                    loss,clean_sums=scaled_loss(result,batch,valid,weights[:2])
+                    subtotal=torch.cat((clean_sums,clean_sums.new_zeros(1)))
+                else:
+                    loss,subtotal=scaled_loss(result,batch,valid,weights)
+                if ledger and phase!="joint" and i+1==len(microbatches):
+                    # The final task may use only one head. Fire all reducer hooks
+                    # so accumulated gradients from earlier no_sync views are reduced.
+                    loss=loss+sum(p.reshape(-1)[0]*0. for p in model.parameters() if p.requires_grad)
                 loss.backward()
             logsum+=subtotal
         norm=torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
@@ -431,7 +506,7 @@ def run(args):
                 if device.type=="cuda":
                     torch.cuda.synchronize(device)
                 now = perf_counter()
-                print(json.dumps(dict(step=step,cursor=cursor,lr=rate,bce=loss_logged[:2].tolist(),
+                print(json.dumps(dict(step=step,cursor=cursor,view_phase=phase,lr=rate,bce=loss_logged[:2].tolist(),
                                       recorded_at_utc=datetime.now(timezone.utc).isoformat(),
                                       step_seconds=now-step_started,
                                       cumulative_training_seconds=meter.state["training_seconds"]+now-meter.train_start,
@@ -439,13 +514,21 @@ def run(args):
                                       mask_statistics=rates,
                                       task_order=["RCA","TSAD"]+(["reconstruction"] if config.aux_reconstruction else []),
                                       sums=sums_logged.tolist(),counts=numbers.tolist(),grad_norm=float(norm))),flush=True)
+        if measurement is not None:
+            if measurement.finished(step,cursor):
+                barrier()
+                if dist.is_initialized():
+                    dist.destroy_process_group()
+                return
+            continue
         select_due = step%args.interval==0 or step==args.steps
         if select_due or (args.recovery_interval and step%args.recovery_interval==0):
             meter.pause_train()
             summary, wins = None, False
             if select_due:
-                summary=validate(model,val,select,args.output/f"selection-{step:06d}.json",device,
-                                 args.eval_batch,args.workers,purpose="selection")
+                with views.evaluation_memory(policy,rank,device):
+                    summary=validate(model,val,select,args.output/f"selection-{step:06d}.json",device,
+                                     args.eval_batch,args.workers,purpose="selection")
                 score=summary["selection_score"]
                 if score is None and not args.fixture:
                     raise ValueError("undefined checkpoint-selection statistic")
@@ -454,10 +537,13 @@ def run(args):
                     best_score=score if score is not None else 0.0
             counts+=reduce_sum(torch.as_tensor(local_exposure,device=device)).cpu().numpy()
             local_exposure.fill(0)
-            recent,slots=gather_consumed(local_consumed,effective,cursor-len(local_consumed)*world)
+            if ledger:
+                recent=ledger.flush()
+            else:
+                recent,slots=gather_consumed(local_consumed,effective,cursor-len(local_consumed)*world)
             if rank==0:
                 consumed=np.concatenate((consumed,recent))
-                if args.balance_ranks:
+                if args.balance_ranks and not ledger:
                     physical_slots=np.concatenate((physical_slots,slots))
                 if len(consumed)!=cursor:
                     raise ValueError("observed consumption count differs from global sampler cursor")
@@ -466,10 +552,16 @@ def run(args):
             if rank==0:
                 atomic_json(args.output/"performance.json",measured)
             state=dict(step=step,cursor=cursor,empty=empty,best_score=best_score,selection=summary,
+                       execution_profile=plan["execution_profile"],execution_model_config=asdict(runtime_config),
                        checkpoint_kind="selection" if select_due else "recovery",
                        exposure=counts,contract=contract,consumed_indices=consumed,
                        reconstructed_prefix=reconstructed_prefix,resources=dict(meter.state))
-            if args.balance_ranks and rank==0:
+            if plan["execution_profile"] == "cl-fast-v1":
+                state["activation_extra_gib_by_rank"]=plan["activation_extra_gib_by_rank"]
+            if ledger and rank==0:
+                state["view_receipt"]=ledger.receipt(consumed)
+                state["view_cards"]=policy["cards"]
+            elif args.balance_ranks and rank==0:
                 state["physical_slots"]=physical_slots
             snapshot=args.output/f"step-{step:06d}.pt"
             save_checkpoint(snapshot,model,opt,state,config,device)
@@ -488,14 +580,15 @@ def run(args):
             dist.destroy_process_group()
         return
     selected=torch.load(best,map_location="cpu",weights_only=False)
-    check_checkpoint_contract(selected,contract)
+    check_checkpoint_contract(selected,native_contract if policy and "view_receipt" not in selected else contract)
     model.load_state_dict(selected["model"])
     best_step=selected["step"]
     del selected
-    calibration=validate(model,val,cal,args.output/"calibration.json",device,args.eval_batch,args.workers,
-                         purpose="calibration")
-    result=validate(model,test,np.arange(len(test)),args.output/"synthetic-test.json",device,args.eval_batch,
-                    args.workers,purpose="test")
+    with views.evaluation_memory(policy,rank,device):
+        calibration=validate(model,val,cal,args.output/"calibration.json",device,args.eval_batch,args.workers,
+                             purpose="calibration")
+        result=validate(model,test,np.arange(len(test)),args.output/"synthetic-test.json",device,args.eval_batch,
+                        args.workers,purpose="test")
     measured=meter.record_job()
     if rank==0:
         atomic_json(args.output/"performance.json",measured)
@@ -537,6 +630,16 @@ def training_config(args):
 
 
 def training_plan(args, world, config):
+    profile=getattr(args,"execution_profile","recipe")
+    view_file=getattr(args,"view_policy",None)
+    if view_file and (world!=6 or args.global_batch!=24 or args.microbatch!=1 or not args.balance_ranks
+                      or not config.aux_reconstruction or profile!="cl-fast-v1"):
+        raise ValueError("CL view policy requires balanced six ranks, batch 24, microbatch 1, auxiliary and cl-fast-v1")
+    budgets=getattr(args,"activation_extra_gib",None) or [0]
+    if len(budgets)==1:
+        budgets=budgets*world
+    if len(budgets)!=world or min(budgets)<0 or (profile=="recipe" and any(budgets)):
+        raise ValueError("Specify one nonnegative CL activation budget or one per rank")
     if min(args.steps,args.microbatch,args.interval,args.global_batch,args.eval_batch,world) <= 0:
         raise ValueError("positive steps, batch sizes and interval required")
     if not 0<=args.warmup<=args.steps or args.workers<0:
@@ -553,12 +656,20 @@ def training_plan(args, world, config):
                 balance_ranks=getattr(args,"balance_ranks",False),
                 selection_windows=getattr(args,"selection_windows",None),
                 defer_final_evaluation=getattr(args,"defer_final_evaluation",False),
-                aux_reconstruction=config.aux_reconstruction,model_config=asdict(config))
+                aux_reconstruction=config.aux_reconstruction,model_config=asdict(config),
+                execution_profile=profile,activation_extra_gib_by_rank=budgets,
+                view_policy_sha256=policy_digest(views.read_policy(view_file)["cards"]) if view_file else None)
 
 
 def argument_parser():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--dataset",type=Path)
+    p.add_argument("--execution-profile",choices=("recipe","cl-fast-v1"),default="recipe")
+    p.add_argument("--activation-extra-gib",type=int,nargs="+")
+    p.add_argument("--view-policy",type=Path)
+    p.add_argument("--throughput-updates",type=int,default=0)
+    p.add_argument("--throughput-warmup",type=int,default=0)
+    p.add_argument("--throughput-from-checkpoint",type=Path)
     p.add_argument("--output",type=Path)
     p.add_argument("--seed",type=int,default=17)
     p.add_argument("--steps",type=int,default=30000)

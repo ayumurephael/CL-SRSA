@@ -177,7 +177,36 @@ def audit(dataset, seed, budget, checkpoint_dir=None):
         if (not np.array_equal(actual,expected) or complete["consumed_id_sha256"] != expected_hash
                 or complete["reconstructed_prefix"] != snapshot["reconstructed_prefix"]):
             raise ValueError("recorded consumption differs from sampler or completion marker")
-        if "rank_assignment" in contract:
+        if contract.get("rank_assignment","").startswith("guarded-views:"):
+            from .view_receipt import pack_receipt
+            from .view_schedule import make_plan, policy_digest
+            from .view_training import PHASES
+            cards=snapshot["view_cards"]
+            digest=policy_digest(cards)
+            receipt=snapshot["view_receipt"]
+            phases,addresses=receipt["phase_codes"],receipt["addresses"]
+            verified=pack_receipt(digest,actual,addresses,phases)
+            if (verified["sha256"]!=receipt["sha256"] or receipt["policy"]!=digest
+                    or contract["rank_assignment"]!="guarded-views:"+digest):
+                raise ValueError("view assignment digest differs from observed visits")
+            cfg=ModelConfig.from_checkpoint(contract["model_config"])
+            for turn,indices in enumerate(actual.reshape(-1,24)):
+                if turn*24 < receipt["native_prefix"]:
+                    native=rank_offsets(corpus.table,indices,6,4,config=cfg if is_replacement(corpus.table) else None)
+                    phase="joint"
+                    groups=[[(int(i),"joint") for i in row] for row in native]
+                else:
+                    phase,groups=make_plan(corpus.table,indices,cfg,cards)
+                planned=np.full((24,2),255,dtype=np.uint8)
+                for rank,group in enumerate(groups):
+                    for pos,(slot,kind) in enumerate(group):
+                        if kind!="masked":planned[slot,0]=5*rank+pos
+                        if kind!="clean":planned[slot,1]=5*rank+pos
+                if phases[turn]!=PHASES.index(phase) or not np.array_equal(planned,addresses[turn*24:turn*24+24]):
+                    raise ValueError("observed physical views differ from qualified plan")
+            result["rank_assignment"]=dict(version=contract["rank_assignment"],verified_visits=int(cursor),
+                                           receipt_sha256=receipt["sha256"])
+        elif "rank_assignment" in contract:
             version = contract["rank_assignment"]
             if version not in (RANK_BALANCE_VERSION, SHAPE_BALANCE_VERSION):
                 raise ValueError("unrecognized rank assignment version")

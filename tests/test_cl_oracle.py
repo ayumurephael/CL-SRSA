@@ -9,7 +9,7 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-from shifted_attention.cl_lag import align_lagged_slots
+from shifted_attention.cl_lag import align_lagged_slots, cached_geometry
 
 
 DEVICES = ["cpu", *(["cuda"] if torch.cuda.is_available() else [])]
@@ -86,16 +86,18 @@ def make_case(dtype, device, n=4, p=5):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("fast", [False, True])
 @pytest.mark.parametrize("dtype,n,p,remat", [
     (torch.float64,4,5,True), (torch.float32,4,6,True), (torch.float64,4,1,False),
     (torch.float64,1,3,True), (torch.float64,2,2,False),
 ])
-def test_all_projected_inputs_and_scales_against_direct(device, dtype, n, p, remat):
+def test_all_projected_inputs_and_scales_against_direct(device, dtype, n, p, remat, fast):
     args = make_case(dtype, device, n, p)
     leaves = [x for x in args if x.requires_grad]
     expected = direct_slots(*args)
     actual = align_lagged_slots(*args, head_tile=1, receiver_tile=2,
-                                donor_tile=2, rematerialize=remat)
+                                donor_tile=2, rematerialize=remat, online=fast,
+                                geometry=cached_geometry(args[5], args[6], dtype) if fast else None)
     torch.testing.assert_close(actual[2], expected[2])
     grad_weights = [torch.randn_like(x) for x in expected[:2]]
     atol = 4.e-5 if dtype is torch.float32 else 1.e-9
