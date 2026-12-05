@@ -26,6 +26,9 @@ def read_policy(path):
         raise ValueError("one positive allocator cap per rank is required")
     if len(policy["activation_extra_gib"]) != 6:
         raise ValueError("provide six activation budgets")
+    evaluation_caps=policy.get("evaluation_caps_gib",caps)
+    if len(evaluation_caps)!=6 or any(cap<=0 for cap in evaluation_caps):
+        raise ValueError("provide six positive evaluation caps")
     return policy
 
 
@@ -47,7 +50,9 @@ def evaluation_memory(policy, rank, device):
     active = policy is not None and device.type == "cuda"
     if active:
         torch.cuda.empty_cache()
-        torch.cuda.set_per_process_memory_fraction(1., device)
+        cap=policy.get("evaluation_caps_gib",policy["allocator_caps_gib"])[rank]
+        total=torch.cuda.get_device_properties(device).total_memory
+        torch.cuda.set_per_process_memory_fraction(cap*2**30/total, device)
     try:
         yield
     finally:
@@ -93,6 +98,7 @@ class ViewLedger:
         self.policy = policy
         self.digest = policy_digest(policy["cards"])
         self.pending = []
+        self.native_prefix = 0
         self.addresses = np.empty((0,2), dtype=np.uint8)
         self.phases = np.empty(0, dtype=np.uint8)
 
@@ -101,6 +107,7 @@ class ViewLedger:
             raise ValueError("restored windows differ from the canonical sampler")
         receipt = saved.get("view_receipt")
         if receipt is None:
+            self.native_prefix = len(expected)
             slots = np.asarray(saved["physical_slots"], dtype=np.uint32)
             if slots.shape != expected.shape or not np.all(np.sort(slots.reshape(-1,24), axis=1) == np.arange(24)):
                 raise ValueError("old rank membership is invalid")
@@ -108,6 +115,7 @@ class ViewLedger:
             self.addresses = np.column_stack((address,address))
             self.phases = np.zeros(len(expected)//24, dtype=np.uint8)
         else:
+            self.native_prefix = receipt["native_prefix"]
             self.addresses = receipt["addresses"]
             self.phases = receipt["phase_codes"]
             rebuilt = pack_receipt(self.digest, expected, self.addresses, self.phases)
@@ -143,5 +151,6 @@ class ViewLedger:
 
     def receipt(self, consumed):
         result = pack_receipt(self.digest, consumed, self.addresses, self.phases)
+        result["native_prefix"] = self.native_prefix
         del result["indices"]  # canonical indices already occupy a top-level checkpoint field
         return result

@@ -63,6 +63,7 @@ class ThroughputMeasurement:
         self.device,self.rank,self.world=device,rank,world
         self.output=args.output
         self.profile=args.execution_profile
+        self.observed_tasks=set()
         self.start=None
         if self.warmup==0:
             self.begin()
@@ -73,6 +74,11 @@ class ThroughputMeasurement:
             torch.cuda.reset_peak_memory_stats(self.device)
         self.start=perf_counter()
 
+    def observe(self, phase, kinds, batches):
+        for kind, batch in zip(kinds, batches, strict=True):
+            _, rows, channels = batch["values"].shape
+            self.observed_tasks.add((phase,kind,rows,channels))
+
     def finished(self,step,cursor):
         updates=step-self.initial
         if updates==self.warmup:
@@ -82,7 +88,8 @@ class ThroughputMeasurement:
         if self.device.type=="cuda":
             torch.cuda.synchronize(self.device)
         seconds=perf_counter()-self.start
-        local=dict(rank=self.rank,seconds=seconds,
+        local=dict(rank=self.rank,seconds=seconds,executed_tasks=sorted(self.observed_tasks),
+                   device_uuid=str(torch.cuda.get_device_properties(self.device).uuid) if self.device.type=="cuda" else None,
                    allocated_mib=torch.cuda.max_memory_allocated(self.device)/2**20 if self.device.type=="cuda" else 0,
                    reserved_mib=torch.cuda.max_memory_reserved(self.device)/2**20 if self.device.type=="cuda" else 0,
                    **runtime_identity(self.device,self.profile))

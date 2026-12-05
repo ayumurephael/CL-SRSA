@@ -290,6 +290,16 @@ def run(args):
     balance_config = config if edition == REPLACEMENT_EDITION else None
     view_path = getattr(args, "view_policy", None)
     policy = views.read_policy(view_path) if view_path else None
+    caps = getattr(args,"allocator_cap_gib",None)
+    if caps is not None:
+        if len(caps)!=world or any(cap<=0 for cap in caps) or policy:
+            raise ValueError("Use one standalone allocator cap per rank or a view policy")
+        plan["allocator_caps_gib"] = caps
+        if device.type=="cuda":
+            free,total = torch.cuda.mem_get_info(device)
+            if caps[rank]*2**30>free:
+                raise RuntimeError(f"Rank {rank} has insufficient free memory for its allocator cap")
+            torch.cuda.set_per_process_memory_fraction(caps[rank]*2**30/total,device)
     if policy:
         plan["view_policy"] = policy
         plan["microtasks_per_rank"] = {"joint":4, "mixed":5}
@@ -419,6 +429,8 @@ def run(args):
     while step<args.steps:
         step_started = perf_counter()
         phase,kinds,microbatches=views.read_update(iterator,effective//args.microbatch,policy is not None)
+        if measurement is not None:
+            measurement.observe(phase,kinds,microbatches)
         if policy:
             model.activation_extra_gib = 0 if phase=="joint" else plan["activation_extra_gib_by_rank"][rank]
         for micro_idx,batch in enumerate(microbatches):
@@ -667,6 +679,7 @@ def argument_parser():
     p.add_argument("--execution-profile",choices=("recipe","cl-fast-v1"),default="recipe")
     p.add_argument("--activation-extra-gib",type=int,nargs="+")
     p.add_argument("--view-policy",type=Path)
+    p.add_argument("--allocator-cap-gib",type=float,nargs="+",help="Standalone allocator limits in logical GPU order")
     p.add_argument("--throughput-updates",type=int,default=0)
     p.add_argument("--throughput-warmup",type=int,default=0)
     p.add_argument("--throughput-from-checkpoint",type=Path)

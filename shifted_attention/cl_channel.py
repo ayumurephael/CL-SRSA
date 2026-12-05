@@ -4,6 +4,7 @@ import math
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 from .attention import StateLinear, accumulation_dtype, bf16_autocast, masked_rows
 from .cl_lag import align_lagged_slots
@@ -135,7 +136,14 @@ class ConvolutionalLagAttention(nn.Module):
                 keys = pack(ka).flatten(2,3).to(dtype)
                 values = pack(va).flatten(2,3).to(dtype)
                 available = pack(live).flatten(2,3)
-                y = self._match(queries,keys,values,available)
+                # The full receiver set can have billions of slot/time scores.
+                # A block checkpoint alone materializes all receiver stripes
+                # during its backward replay. Free each stripe after its VJP.
+                if self.fast and rematerialize and torch.is_grad_enabled() and b*n*self.heads*self.slots*p*p>2**25:
+                    y = checkpoint(self._match,queries,keys,values,available,
+                                   use_reentrant=False,preserve_rng_state=False)
+                else:
+                    y = self._match(queries,keys,values,available)
                 chunks.append(y.transpose(1,2).reshape(b,-1,p,s))
         evidence = torch.cat(chunks,dim=1) * self.gate_proj(z).sigmoid()
         return masked_rows(self.out_proj(evidence),query_valid)

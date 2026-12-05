@@ -28,6 +28,33 @@ def test_production_parameter_counts_and_training_only_weights():
     assert sum(p.numel() for p in model.remove_reconstruction_head().parameters()) == 29016002
 
 
+@pytest.mark.parametrize("budget",[0,6])
+def test_fast_split_views_match_native_full_gradient(budget):
+    cfg=replace(ModelConfig.fixture(), blocks=2, lag_donor_tile=1, lag_receiver_tile=1,
+                checkpoint_blocks=True, checkpoint_decoder=True, source_chunk_size=2,time_chunk_size=1)
+    native=SRSA(cfg).train()
+    fast=SRSA(cfg,execution_profile="cl-fast-v1",activation_extra_gib=budget).train()
+    fast.load_state_dict(native.state_dict(),strict=True)
+    x,obs,time,active=inputs()
+    _,valid,_=native.tokenize(x,obs,time,active)
+    masked=torch.zeros_like(valid)
+    masked[:,:,1]=valid[:,:,1]
+    truth=native(x,obs,time,active,reconstruction_mask=masked)
+    clean=fast(x,obs,time,active)
+    recon=fast(x,obs,time,active,reconstruction_mask=masked,reconstruction_only=True)
+    assert set(recon)=={"reconstruction_sse"}
+    for key in truth:
+        torch.testing.assert_close((recon|clean)[key],truth[key],atol=2e-5,rtol=2e-5)
+    def score(output):
+        return output["anomaly_logits"].square().mean()+output["root_logits"].square().mean()
+    (score(truth)+truth["reconstruction_sse"]/100).backward()
+    score(clean).backward()
+    (recon["reconstruction_sse"]/100).backward()
+    for (name,a),(other,b) in zip(native.named_parameters(),fast.named_parameters(),strict=True):
+        assert name==other and a.grad is not None and b.grad is not None
+        torch.testing.assert_close(a.grad,b.grad,atol=3e-5,rtol=2e-4,msg=name)
+
+
 def test_channel_set_equivariance_padding_and_missing_point():
     model = SRSA(ModelConfig.fixture()).eval()
     x, obs, time, active = inputs()

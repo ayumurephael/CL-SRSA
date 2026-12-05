@@ -46,3 +46,24 @@ Wait for the generator to publish `COMPLETE.json` and use a fresh `CL_RUN` for e
 The seed-17 schedule visits 720,000 unique windows: 120,000 healthy and 480,000 faulty from the reference recipe, plus 24,000 healthy and 96,000 faulty from the sustained recipe. Sampling preserves channel width, eligible fault counts and modes, reference template/severity and duration/window-width representation within finite-budget strata. The four shuffled portions of the schedule distribute sparse strata over training. Within each update, six ranks use retained rows, channels, dual-view computation and FFT geometry to balance work. Every rank receives four windows, including full 4,096- and 8,192-row examples. After publication use `python -m shifted_attention.consumption --dataset "$CORPUS" --seed 17 --budget 720000 --output sampling.json` to inspect actual point supervision and root exposure.
 
 The official run trains from scratch for 30,000 updates at global batch 24, with 3,000 warm-up updates followed by cosine decay. It saves recovery checkpoints every 1,000 updates and selects on the full selection split at 8k, 16k, 24k and 30k, then calibrates and tests the selected checkpoint. Run artifacts live under `$CL_RUN/checkpoints/seed-17/`. Training and evaluation load the explicit CL architecture ID and configuration. See [benchmark protocols](BENCHMARKS.md) for downstream inference.
+
+## Fast six-GPU execution for the replacement release
+
+`cl-fast-v1` keeps the two 256-dimensional streams, all eight blocks, all legal channel/lag pairs, the reconstruction mask draw, and the global normalization of each objective. The FFT alignment caches the view-specific support across blocks and combines donor stripes with a running softmax maximum. Large slot/time attention matrices are recomputed by receiver stripe on backward. PyTorch indexing remains available for lag gradients on devices outside the tested Triton configuration.
+
+For a bounded measurement, use a clean checkout of the published SHA and a fresh output directory. Quotas are in GiB of PyTorch allocator memory, in `CUDA_VISIBLE_DEVICES` order. Reserve additional memory for the CUDA context, NCCL, and other jobs. Replace the shell variables below with limits for the six GPUs at launch time.
+
+```bash
+python -m launch.fast probe --commit "$VERIFIED_SHA" --dataset "$CORPUS" \
+    --output "$CL_RUN/probe-joint" --allocator-cap-gib $SIX_CAPS --warmup-updates 2 --updates 6
+python -m launch.fast probe --commit "$VERIFIED_SHA" --dataset "$CORPUS" \
+    --output "$CL_RUN/probe-views" --policy "$CL_DEVICE_POLICY" --warmup-updates 2 --updates 6
+python -m launch.fast train --commit "$VERIFIED_SHA" --dataset "$CORPUS" \
+    --output "$CL_RUN/checkpoints/fast-seed-17" --policy "$CL_DEVICE_POLICY"
+```
+
+Use `resume` with the same formal directory and policy for recovery. Each probe uses the ordinary seed-17 finite sampler, actual optimizer and six DDP ranks, writes per-rank elapsed time, distinct executed view shapes and allocated/reserved memory to `throughput.json`, and exits at its configured limit. Probes create independent output directories. Measure long windows separately because the opening updates need not contain an 8,192 × 128 example.
+
+The per-host policy is JSON. Set `architecture_id` to `dual-stream-cl-srsa-w256-v1`, and provide six `allocator_caps_gib`, six `activation_extra_gib`, and six `cards` ordered by logical rank. Optional `evaluation_caps_gib` overrides evaluation limits. Each card has its physical `device_uuid`, `minimum_free_mib`, `evidence` identifying its CL-SRSA measurement, and `limits` keyed by `joint`, `clean`, and `masked`. Each limit is a list of [maximum retained time rows, maximum channels] pairs. Use `fallback_joint_limits` for joint shapes verified with activation extra set to zero. Recheck allocator quotas, held-out evaluation shapes, physical UUIDs and all shape ceilings on the intended host. SRSA memory limits and SRSA throughput estimates do not quantify CL's FFT and slot/time workload.
+
+With a policy, the largest six windows of an update can distribute clean supervision and masked reconstruction to different ranks. Mixed updates execute 30 view tasks for 24 distinct sampler positions. Whole-window fallback executes 24 joint tasks. Both globally normalize the same two supervised losses and the same masked scalar positions; both consume exactly 24 visits. New checkpoints record observed clean/masked physical addresses alongside canonical indices. A complete update with no admissible placement raises an error before its windows are consumed. The original `recipe` remains available for direct comparisons.
